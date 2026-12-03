@@ -4,6 +4,7 @@ Start it with run.bat (Windows) or run.sh (macOS/Linux). Every setting lives in 
 this file; the first run creates it from .env.example and asks for anything required.
 """
 import getpass
+import json
 import os
 import re
 import shutil
@@ -31,11 +32,14 @@ SCHEDULE_BUILDER_LINK = "text=My Schedule Builder"
 TERM_LINKS = "a[href^='javascript:UU.caseTermContinue(']"
 # "Full classes" switch: must be on, or a full course shows no schedule results and no seat count
 REQUIRED_SWITCH = "#hide_full_label"
+# Extra wait after the enrollment result loads, before the screenshot for Discord
+SCREENSHOT_SETTLE_SECONDS = 3
 
 QUESTIONS = [
     ("UOFA_USERNAME", "Your CCID (the part before @ualberta.ca)", {}),
     ("UOFA_PASSWORD", "Your CCID password (hidden as you type)", {"secret": True}),
-    ("COURSES", "Courses to watch, as shown in Schedule Builder, separated by commas (e.g. INT D 249, CMPUT 301)", {}),
+    ("COURSES", "Courses to watch, as shown in Schedule Builder, separated by commas (e.g. INT D 249, CMPUT 301). "
+                "To watch only certain sections, add their class numbers after a colon (e.g. BUEC 342: 12345)", {}),
     ("DISCORD_WEBHOOK_URL", "Discord webhook URL for alerts (optional, press Enter to skip)", {"required": False}),
     ("DISCORD_USER_ID", "Your Discord user ID so alerts ping you (optional, press Enter to skip)", {"required": False}),
 ]
@@ -90,14 +94,24 @@ def load_config():
             set_key(ENV_PATH, key, value)
             os.environ[key] = value
 
-    courses = [course.strip() for course in os.environ["COURSES"].split(",") if course.strip()]
-    if not courses:
+    # Each entry is "INT D 249" (watch every section shown) or "BUEC 342: 12345 12346" (only those class numbers)
+    sections = {}
+    for entry in os.environ["COURSES"].split(","):
+        name, _, numbers = entry.partition(":")
+        if not name.strip():
+            continue
+        class_numbers = numbers.split()
+        if not all(number.isdigit() for number in class_numbers):
+            raise SystemExit(f"'{entry.strip()}' in COURSES: class numbers after the colon must be numbers, e.g. BUEC 342: 12345")
+        sections[" ".join(name.split())] = class_numbers
+    if not sections:
         raise SystemExit("COURSES in .env is empty. Add at least one course, e.g. COURSES='INT D 249'.")
 
     return {
         "username": os.environ["UOFA_USERNAME"],
         "password": os.environ["UOFA_PASSWORD"],
-        "courses": courses,
+        "courses": list(sections),
+        "sections": sections,
         "webhook": os.getenv("DISCORD_WEBHOOK_URL", ""),
         "discord_user_id": os.getenv("DISCORD_USER_ID", ""),
         "check_interval": int_setting("CHECK_INTERVAL_SECONDS", 30),
@@ -105,14 +119,24 @@ def load_config():
     }
 
 
-def notify(config, message):
+def notify(config, message, screenshot=None):
+    """Print the message and send it to Discord, with a PNG screenshot (bytes) attached if given."""
     print(message)
     if not config["webhook"]:
         return
     if config["discord_user_id"]:
         message = f"<@{config['discord_user_id']}> {message}"
     try:
-        requests.post(config["webhook"], json={"content": message}, timeout=10)
+        if screenshot:
+            # Discord takes attachments only as multipart form data, with the text in a payload_json field
+            requests.post(
+                config["webhook"],
+                data={"payload_json": json.dumps({"content": message})},
+                files={"file": ("enrollment.png", screenshot, "image/png")},
+                timeout=30,
+            ).raise_for_status()
+        else:
+            requests.post(config["webhook"], json={"content": message}, timeout=10)
     except Exception as e:
         print(f"Failed to send Discord notification: {e}")
 
@@ -223,6 +247,35 @@ def find_seat_spans(page, course):
     return seat_spans
 
 
+# For each seat count, climb to the biggest element holding only that one count: the section's
+# block, whose text includes its class number (e.g. 80672). Done in the page because the
+# block's markup isn't something we can name with a stable selector.
+SECTION_TEXT_JS = """spans => spans.map(span => {
+    let block = span;
+    while (block.parentElement && block.parentElement.querySelectorAll('span.seatText').length === 1) {
+        block = block.parentElement;
+    }
+    return {seats: span.innerText.trim(), section: block.innerText};
+})"""
+
+
+def read_sections(spans, class_numbers):
+    """Seat texts for the course's sections, limited to class_numbers if any were given.
+    Returns (seat texts, class numbers that weren't found on the page)."""
+    sections = spans.evaluate_all(SECTION_TEXT_JS)
+    if not class_numbers:
+        return [section["seats"] for section in sections], []
+    picked, missing = [], []
+    for number in class_numbers:
+        # Compare whole numbers, so 8067 doesn't match a section whose class number is 80672
+        matches = [s["seats"] for s in sections if number in re.findall(r"\d+", s["section"])]
+        if matches:
+            picked.append(matches[0])
+        else:
+            missing.append(number)
+    return picked, missing
+
+
 def parse_seats(seat_text):
     """'Seats: 70/98' -> (70, 98): seats taken, then capacity. Returns None if it doesn't parse."""
     match = re.search(r"(\d+)\s*/\s*(\d+)", seat_text)
@@ -247,6 +300,33 @@ def enroll(page):
     confirm_button = page.locator("input.big_button.pbut1")
     confirm_button.wait_for()
     confirm_button.click()
+
+
+def take_screenshot(page):
+    """Full-page PNG of whatever the tab shows now (the enrollment result), or None if it fails.
+    A failed screenshot must never stop the bot, so errors are only printed."""
+    started = time.monotonic()
+    try:
+        # Right after the confirm click the old page is still showing, so first wait for the
+        # confirm button to go away, which means the result page has replaced it.
+        try:
+            page.locator("input.big_button.pbut1").wait_for(state="detached", timeout=15_000)
+        except PlaywrightTimeout:
+            print("  Screenshot: the confirm button was still there after 15s, going ahead anyway.")
+        # "load", not "networkidle": BearTracks pages can keep making requests in the background,
+        # so the network may never go quiet and "networkidle" would sit out its whole timeout.
+        try:
+            page.wait_for_load_state("load", timeout=15_000)
+        except PlaywrightTimeout:
+            print("  Screenshot: the result page hadn't finished loading after 15s, going ahead anyway.")
+        # The result table can still be drawing after the page loads
+        time.sleep(SCREENSHOT_SETTLE_SECONDS)
+        screenshot = page.screenshot(full_page=True, timeout=30_000)
+        print(f"  Screenshot taken {time.monotonic() - started:.0f}s after confirming.")
+        return screenshot
+    except Exception as e:
+        print(f"Couldn't take a screenshot: {e}")
+        return None
 
 
 def launch_browser(p):
@@ -320,18 +400,29 @@ def watch_and_enroll(config):
                     spans.first.wait_for(timeout=120_000)
                     spans.first.scroll_into_view_if_needed()
 
-                    seat_texts = [text.strip() for text in spans.all_inner_texts()]
+                    seat_texts, missing = read_sections(spans, config["sections"][course])
+                    if missing:
+                        print(
+                            f"  Class number {', '.join(missing)} isn't in {course}'s schedule results. Pick that "
+                            f"section in Schedule Builder so it's in the built schedule. Skipping {course} this round."
+                        )
+                        continue
                     print(f"{time.strftime('%H:%M:%S')}  {course}: {' | '.join(seat_texts)}")
                     seats = [parse_seats(text) for text in seat_texts]
                     if None in seats:
                         print(f"  Couldn't read a seat count for {course}, skipping it this round.")
                         continue
 
-                    # Enroll only when every section in the schedule (lecture, lab, ...) has a free seat
+                    # Enroll only when every watched section (all of them shown, or just the chosen class numbers) has a free seat
                     if all(taken < capacity for taken, capacity in seats):
                         notify(config, f"Seat opened in {course} ({' | '.join(seat_texts)}) — enrolling now.")
                         enroll(page)
-                        notify(config, f"Submitted enrollment for {course}. Check BearTracks to confirm it went through.")
+                        notify(
+                            config,
+                            f"Submitted enrollment for {course}. Screenshot of the result attached; "
+                            f"check BearTracks to confirm it went through.",
+                            screenshot=take_screenshot(page),
+                        )
                         remaining.remove(course)
                         if remaining:
                             notify(config, f"Still watching {', '.join(remaining)}.")
