@@ -14,6 +14,7 @@ import requests
 from dotenv import load_dotenv, set_key, unset_key
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from playwright.sync_api import expect
 from playwright.sync_api import sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -28,6 +29,8 @@ PORTAL_URL = "https://www.beartracks.ualberta.ca/"
 SSO_BUTTON = "img[alt='Click for single sign-on']"
 SCHEDULE_BUILDER_LINK = "text=My Schedule Builder"
 TERM_LINKS = "a[href^='javascript:UU.caseTermContinue(']"
+# "Full classes" switch: must be on, or a full course shows no schedule results and no seat count
+REQUIRED_SWITCH = "#hide_full_label"
 
 QUESTIONS = [
     ("UOFA_USERNAME", "Your CCID (the part before @ualberta.ca)", {}),
@@ -182,20 +185,48 @@ def open_schedule_builder(page, config):
     return schedule_builder_page
 
 
-def find_seat_span(page, course):
-    seat_span = page.locator(
-        f"xpath=//h4[@class='course_title'][contains(@aria-label, '{course}')]"
-        f"/following::span[@class='seatText'][1]"
+def ensure_switch_on(page):
+    """Turn the Schedule Builder switch on if it's off.
+    Clicking blindly would flip it back off whenever a reload keeps it on, so check the
+    checkbox behind it first."""
+    switch = page.locator(REQUIRED_SWITCH).first
+    try:
+        switch.wait_for(timeout=60_000)
+    except PlaywrightTimeout:
+        raise RuntimeError(f"Couldn't find the switch ({REQUIRED_SWITCH}) in Schedule Builder.")
+    checkbox = switch.locator("input.mdl-switch__input")
+    if checkbox.is_checked():
+        return
+    # Click the label, not .mdl-switch__thumb: MDL lays its ripple span over the thumb, so Playwright
+    # sees the thumb as covered and keeps scrolling and retrying forever. The ripple is inside the
+    # label, so a click on the label goes through, and the label toggles its checkbox.
+    switch.click(timeout=30_000)
+    expect(checkbox).to_be_checked()
+    page.wait_for_load_state("networkidle")
+
+
+def find_seat_spans(page, course):
+    """Every seat count under the course's heading in the schedule results: one per section
+    (a lecture and a lab each have their own), stopping at the next course's heading."""
+    title = f"h4[@class='course_title'][contains(@aria-label, '{course}')]"
+    seat_spans = page.locator(
+        f"xpath=//span[@class='seatText'][preceding::h4[@class='course_title'][1][self::{title}]]"
     )
     try:
-        seat_span.wait_for(timeout=60_000)
+        seat_spans.first.wait_for(timeout=60_000)
     except PlaywrightTimeout:
         print(
             f"Still can't find {course} on the page. Make sure it's added to your courses in "
             f"Schedule Builder and the name matches exactly. Waiting..."
         )
-        seat_span.wait_for()
-    return seat_span
+        seat_spans.first.wait_for()
+    return seat_spans
+
+
+def parse_seats(seat_text):
+    """'Seats: 70/98' -> (70, 98): seats taken, then capacity. Returns None if it doesn't parse."""
+    match = re.search(r"(\d+)\s*/\s*(\d+)", seat_text)
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def reopen_schedule_builder(stale_page, config):
@@ -242,7 +273,6 @@ def watch_and_enroll(config):
 
         page = context.pages[0] if context.pages else context.new_page()
         seat_spans = {}
-        previous_values = {}
         consecutive_login_failures = 0
         # Set whenever we're not sure the tab is still on Schedule Builder: at startup, after the
         # session expires, after enrolling, and after unexpected errors
@@ -253,7 +283,8 @@ def watch_and_enroll(config):
             if needs_reopen:
                 try:
                     page = reopen_schedule_builder(page, config)
-                    seat_spans = {course: find_seat_span(page, course) for course in remaining}
+                    ensure_switch_on(page)
+                    seat_spans = {course: find_seat_spans(page, course) for course in remaining}
                     needs_reopen = False
                     consecutive_login_failures = 0
                 except Exception as relogin_error:
@@ -282,23 +313,23 @@ def watch_and_enroll(config):
                     needs_reopen = True
                     continue
 
-                for course in list(remaining):
-                    seat_span = seat_spans[course]
-                    seat_span.wait_for(timeout=120_000)
-                    seat_span.scroll_into_view_if_needed()
+                ensure_switch_on(page)
 
-                    seat_text = seat_span.inner_text().strip()
-                    print(f"{time.strftime('%H:%M:%S')}  {course}: {seat_text}")
-                    try:
-                        first_number = int(seat_text.split("/")[0].strip())
-                    except ValueError:
+                for course in list(remaining):
+                    spans = seat_spans[course]
+                    spans.first.wait_for(timeout=120_000)
+                    spans.first.scroll_into_view_if_needed()
+
+                    seat_texts = [text.strip() for text in spans.all_inner_texts()]
+                    print(f"{time.strftime('%H:%M:%S')}  {course}: {' | '.join(seat_texts)}")
+                    seats = [parse_seats(text) for text in seat_texts]
+                    if None in seats:
                         print(f"  Couldn't read a seat count for {course}, skipping it this round.")
                         continue
 
-                    previous_value = previous_values.get(course)
-                    previous_values[course] = first_number
-                    if previous_value is not None and first_number < previous_value:
-                        notify(config, f"Seat opened in {course} ({seat_text}) — enrolling now.")
+                    # Enroll only when every section in the schedule (lecture, lab, ...) has a free seat
+                    if all(taken < capacity for taken, capacity in seats):
+                        notify(config, f"Seat opened in {course} ({' | '.join(seat_texts)}) — enrolling now.")
                         enroll(page)
                         notify(config, f"Submitted enrollment for {course}. Check BearTracks to confirm it went through.")
                         remaining.remove(course)
